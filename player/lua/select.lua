@@ -21,6 +21,9 @@ local input = require "mp.input"
 local options = {
     history_date_format = "%Y-%m-%d %H:%M:%S",
     hide_history_duplicates = true,
+    menu_conf_path = "~~/menu.conf",
+    max_playlist_items = 25,
+    use_context_menu_script = "auto",
 }
 
 require "mp.options".read_options(options, nil, function () end)
@@ -39,6 +42,35 @@ local function show_error(message)
     end
 end
 
+local function to_map(t)
+    local map = {}
+
+    for _, value in pairs(t) do
+        map[value] = true
+    end
+
+    return map
+end
+
+local function format_playlist_entry(entry, show, trailing_slash_pattern)
+    local item = entry.title
+
+    if not item or show ~= "title" then
+        item = entry.filename
+
+        if not item:find("://") then
+            item = select(2, utils.split_path(
+                item:gsub(trailing_slash_pattern, "")))
+        end
+
+        if entry.title and show == "both" then
+            item = entry.title .. " (" .. item .. ")"
+        end
+    end
+
+    return item
+end
+
 mp.add_key_binding(nil, "select-playlist", function ()
     local playlist = {}
     local default_item
@@ -47,17 +79,7 @@ mp.add_key_binding(nil, "select-playlist", function ()
                                    and "[/\\]+$" or "/+$"
 
     for i, entry in ipairs(mp.get_property_native("playlist")) do
-        playlist[i] = entry.title
-        if not playlist[i] or show ~= "title" then
-            playlist[i] = entry.filename
-            if not playlist[i]:find("://") then
-                playlist[i] = select(2, utils.split_path(
-                    playlist[i]:gsub(trailing_slash_pattern, "")))
-            end
-        end
-        if entry.title and show == "both" then
-            playlist[i] = string.format("%s (%s)", entry.title, playlist[i])
-        end
+        playlist[i] = format_playlist_entry(entry, show, trailing_slash_pattern)
 
         if entry.playing then
             default_item = i
@@ -229,6 +251,10 @@ mp.add_key_binding(nil, "select-chapter", function ()
     })
 end)
 
+local function format_edition(edition)
+    return edition.title or ("Edition " .. edition.id + 1)
+end
+
 mp.add_key_binding(nil, "select-edition", function ()
     local edition_list = mp.get_property_native("edition-list")
 
@@ -241,7 +267,7 @@ mp.add_key_binding(nil, "select-edition", function ()
     local default_item = mp.get_property_native("current-edition")
 
     for i, edition in ipairs(edition_list) do
-        editions[i] = edition.title or ("Edition " .. edition.id + 1)
+        editions[i] = format_edition(edition)
     end
 
     input.select({
@@ -381,6 +407,10 @@ mp.add_key_binding(nil, "select-subtitle-line", function ()
     })
 end)
 
+local function format_audio_device(device)
+    return device.name .. " (" .. device.description .. ")"
+end
+
 mp.add_key_binding(nil, "select-audio-device", function ()
     local devices = mp.get_property_native("audio-device-list")
     local items = {}
@@ -396,7 +426,7 @@ mp.add_key_binding(nil, "select-audio-device", function ()
     end
 
     for i, device in ipairs(devices) do
-        items[i] = device.name .. " (" .. device.description .. ")"
+        items[i] = format_audio_device(device)
 
         if device.name == selected_device then
             default_item = i
@@ -550,7 +580,7 @@ mp.add_key_binding(nil, "select-watch-later", function ()
     })
 end)
 
-mp.add_key_binding(nil, "select-binding", function ()
+local function get_active_bindings()
     local bindings = {}
 
     for _, binding in pairs(mp.get_property_native("input-bindings")) do
@@ -559,13 +589,18 @@ mp.add_key_binding(nil, "select-binding", function ()
                (bindings[binding.key].is_weak and not binding.is_weak) or
                (binding.is_weak == bindings[binding.key].is_weak and
                 binding.priority > bindings[binding.key].priority)
-        ) then
+        ) and binding.section ~= "input_forced_console"
+          and binding.section ~= "input_forced_stats" then
             bindings[binding.key] = binding
         end
     end
 
+    return bindings
+end
+
+mp.add_key_binding(nil, "select-binding", function ()
     local items = {}
-    for _, binding in pairs(bindings) do
+    for _, binding in pairs(get_active_bindings()) do
         if binding.cmd ~= "ignore" then
             items[#items + 1] = binding.key .. " " .. binding.cmd
         end
@@ -689,7 +724,7 @@ mp.add_key_binding(nil, "menu", function ()
     local text_sub_selected = false
     local is_disc = mp.get_property("current-demuxer") == "disc"
 
-    local image_sub_codecs = {["dvd_subtitle"] = true, ["hdmv_pgs_subtitle"] = true}
+    local image_sub_codecs = to_map({"dvd_subtitle", "hdmv_pgs_subtitle"})
 
     for _, track in pairs(mp.get_property_native("track-list")) do
         if track.type == "sub" then
@@ -751,3 +786,423 @@ mp.add_key_binding(nil, "menu", function ()
         end,
     })
 end)
+
+
+local cached_properties = {}
+local property_cache = {}
+local active_bindings = {}
+
+local property_set = {}
+local function property_exists(key)
+    if not next(property_set) then
+        property_set = to_map(mp.get_property_native("property-list"))
+    end
+
+    return property_set[key] ~= nil
+end
+
+function _G.get(name, default)
+    if not cached_properties[name] then
+        local result, err = mp.get_property_native(name)
+        cached_properties[name] = true
+        property_cache[name] = result
+
+        -- Property has to not exist and the toplevel of property in the name
+        -- must also not have an existing match in the property set for this to
+        -- be considered an error. This allows things like user-data/test to
+        -- still work.
+        if err == "property not found" and not property_exists(name:match("^([^/]+)")) then
+            mp.msg.error("Property '" .. name .. "' was not found.")
+        end
+    end
+
+    if property_cache[name] == nil then
+        return default
+    end
+
+    return property_cache[name]
+end
+
+local function magic_get(name)
+    -- Lua identifiers can't contain "-", so in order to match with mpv property
+    -- conventions, replace "_" to "-".
+    return get(name:gsub("_", "-"), nil)
+end
+
+local evil_magic = {}
+setmetatable(evil_magic, {
+    __index = function(_, key)
+        -- Interpret everything as property, unless it already exists as a
+        -- non-nil global value.
+        if _G[key] ~= nil then
+            return _G[key]
+        end
+
+        return magic_get(key)
+    end,
+})
+
+_G.p = {}
+setmetatable(p, {
+    __index = function(_, key)
+        return magic_get(key)
+    end,
+})
+
+local function evaluate_condition(chunk, chunkname)
+    chunk = "return " .. chunk
+    chunkname = 'Menu entry "' .. chunkname .. '"'
+
+    local result, err
+
+    -- luacheck: push
+    -- luacheck: ignore setfenv loadstring
+    if setfenv then -- lua 5.1
+        result, err = loadstring(chunk, chunkname)
+        if result then
+            setfenv(result, evil_magic)
+        end
+    else -- lua 5.2
+        result, err = load(chunk, chunkname, "t", evil_magic)
+    end
+    -- luacheck: pop
+
+    if not result then
+        mp.msg.error(chunkname .. " : " .. err)
+        return false
+    end
+
+    local status
+    status, result = pcall(result)
+
+    if not status then
+        mp.msg.verbose(chunkname .. " error on evaluating: " .. result)
+        return false
+    end
+
+    return not not result
+end
+
+local function clamp_submenu(submenu, cmd)
+    if #submenu <= options.max_playlist_items then
+       return submenu
+    end
+
+    local mid = 1
+    for i, item in pairs(submenu) do
+        if item.state then
+            mid = i
+            break
+        end
+    end
+
+    local offset = math.floor(options.max_playlist_items / 2)
+    local first = mid + 1 - offset
+    local last = mid + offset
+
+    if first < 1 then
+        first = 1
+        last = options.max_playlist_items
+    end
+
+    if last > #submenu then
+        first = math.max(#submenu - options.max_playlist_items + 1, 1)
+        last = #submenu
+    end
+
+    local clamped = {}
+
+    if first > 1 then
+        clamped[1] = {
+            title = "…",
+            cmd = cmd,
+            shortcut = first - 1 .. " more",
+        }
+    end
+
+    for i = first, last do
+        clamped[#clamped + 1] = submenu[i]
+    end
+
+    if last < #submenu then
+        clamped[#clamped + 1] = {
+            title = "…",
+            cmd = cmd,
+            shortcut = #submenu - last .. " more",
+        }
+    end
+
+    return clamped
+end
+
+local function playlist()
+    local menu = {}
+    local show = mp.get_property_native("osd-playlist-entry")
+    local trailing_slash_pattern = mp.get_property("platform") == "windows"
+                                   and "[/\\]+$" or "/+$"
+
+    for i, entry in ipairs(mp.get_property_native("playlist")) do
+        menu[i] = {
+            title = format_playlist_entry(entry, show, trailing_slash_pattern),
+            cmd = "playlist-play-index " .. (i - 1)
+        }
+
+        if entry.playing then
+            menu[i].state = {"checked"}
+        end
+    end
+
+    return clamp_submenu(menu, "script-binding select/select-playlist")
+end
+
+local function tracks(property, type)
+    local menu = {}
+
+    for _, track in ipairs(mp.get_property_native("track-list")) do
+        if track.type == type then
+            menu[#menu + 1] = {
+                -- Remove the circles since checkmarks are already added.
+                title = format_track(track):sub(5),
+                cmd = "set " .. property .. " " .. track.id,
+            }
+
+            if track.selected then
+                menu[#menu].cmd = "set " .. property .. " no"
+                menu[#menu].state = {"checked"}
+            end
+        end
+    end
+
+    return menu
+end
+
+local function chapters()
+    local menu = {}
+    local current_chapter = mp.get_property_native("chapter")
+    local duration = mp.get_property_native("duration", math.huge)
+
+    for i, chapter in ipairs(mp.get_property_native("chapter-list")) do
+        menu[i] = {
+            title = chapter.title,
+            cmd = "set chapter " .. (i - 1),
+            shortcut = format_time(chapter.time, duration),
+        }
+
+        if i == current_chapter + 1 then
+            menu[i].state = {"checked"}
+        end
+    end
+
+    return menu
+end
+
+local function editions()
+    local menu = {}
+    local current_edition = mp.get_property_native("current-edition")
+
+    for i, edition in ipairs(mp.get_property_native("edition-list", {})) do
+        menu[i] = {
+            title = format_edition(edition),
+            cmd = "set edition " .. (i - 1),
+        }
+
+        if i == current_edition + 1 then
+            menu[i].state = {"checked"}
+        end
+    end
+
+    return menu
+end
+
+local function audio_devices()
+    local menu = {}
+    local selected_device = mp.get_property("audio-device")
+
+    for i, device in ipairs(mp.get_property_native("audio-device-list")) do
+        menu[i] = {
+            title = format_audio_device(device),
+            cmd = "set audio-device " .. device.name,
+        }
+
+        if device.name == selected_device then
+            menu[i].state = {"checked"}
+        end
+    end
+
+    return menu
+end
+
+local submenus = {
+    ["$playlist"] = playlist,
+    ["$video-tracks"] = function () return tracks("video", "video") end,
+    ["$audio-tracks"] = function () return tracks("audio", "audio") end,
+    ["$sub-tracks"] = function () return tracks("sub", "sub") end,
+    ["$secondary-sub-tracks"] = function () return tracks("secondary-sid", "sub") end,
+    ["$chapters"] = chapters,
+    ["$editions"] = editions,
+    ["$audio-devices"] = audio_devices,
+}
+
+local submenu_commands = {
+    ["$playlist"] = "script-binding select/select-playlist",
+    ["$video-tracks"] = "script-binding select/select-vid",
+    ["$audio-tracks"] = "script-binding select/select-aid",
+    ["$sub-tracks"] = "script-binding select/select-sid",
+    ["$secondary-sub-tracks"] = "script-binding select/select-secondary-sid",
+    ["$chapters"] = "script-binding select/select-chapter",
+    ["$editions"] = "script-binding select/select-edition",
+    ["$audio-devices"] = "script-binding select/select-audio-device",
+}
+
+local function get_shortcut(cmd)
+    local shortcuts = {}
+    local uncommon_keys = to_map({
+        "MBTN_BACK", "MBTN_FORWARD", "POWER", "PLAY", "PAUSE", "PLAYPAUSE",
+        "PLAYONLY", "PAUSEONLY", "STOP", "FORWARD", "REWIND", "NEXT", "PREV",
+        "VOLUME_UP", "VOLUME_DOWN", "MUTE", "CLOSE_WIN",
+    })
+
+    for _, binding in pairs(active_bindings) do
+        if binding.cmd == cmd and not uncommon_keys[binding.key]
+           and not binding.key:find("KP_") then
+            shortcuts[#shortcuts + 1] = binding.key
+        end
+    end
+
+    return table.concat(shortcuts, ",")
+end
+
+local function parse_menu_entry(line)
+    local tokens = {}
+    local separator = "\t+"
+    for token in line:gmatch("(.-)" .. separator) do
+        tokens[#tokens + 1] = token
+    end
+    tokens[#tokens + 1] = line:gsub(".*" .. separator, "")
+
+    if tokens[1] == "" then
+        return { type = "separator" }
+    end
+
+    local state_start = 3
+    for _, state in pairs({"checked", "disabled", "hidden"}) do
+        if not tokens[2] or tokens[2]:find("^" .. state .. "=") then
+            state_start = 2
+            break
+        end
+    end
+
+    local states = {}
+    for i = state_start, #tokens do
+        local state, condition = tokens[i]:match("(.-)=(.*)")
+
+        if evaluate_condition(condition, tokens[1]) then
+            states[#states + 1] = state
+        end
+    end
+
+    if state_start == 2 then
+        return {
+            type = "submenu",
+            title = tokens[1],
+            state = states,
+            submenu = {},
+        }
+    end
+
+    if not submenus[tokens[2]] then
+        return {
+            title = tokens[1],
+            cmd = tokens[2],
+            shortcut = get_shortcut(tokens[2]),
+            state = states,
+        }
+    end
+
+    local submenu = submenus[tokens[2]]()
+
+    if not submenu[1] then
+        states[#states + 1] = "disabled"
+    end
+
+    return {
+        title = tokens[1],
+        submenu = submenu,
+        shortcut = get_shortcut(submenu_commands[tokens[2]]),
+        state = states,
+    }
+end
+
+mp.add_key_binding(nil, "context-menu", function (info)
+    if info.event == "repeat" then
+        return
+    end
+
+    local use_context_menu_script = options.use_context_menu_script == "yes"
+        or mp.get_property_native("load-context-menu")
+
+    if info.event == "up" then
+        if use_context_menu_script then
+            mp.commandv("script-message-to", "context_menu", "select")
+        end
+
+        return
+    end
+
+    active_bindings = get_active_bindings()
+
+    local menu_conf
+    local file_handle = io.open(mp.command_native({"expand-path", options.menu_conf_path}))
+    if file_handle then
+        menu_conf = file_handle:read("*a")
+        file_handle:close()
+    else
+        menu_conf = mp.get_property("default-menu")
+    end
+
+    local lines = {}
+    for line in menu_conf:gmatch("(.-)\n") do
+        lines[#lines + 1] = line
+    end
+
+    local data = {}
+    local last_leading_whitespace = ""
+    local menus = { [""] = data }
+
+    for i, line in ipairs(lines) do
+        local leading_whitespace = line:match("^%s*")
+        local entry = parse_menu_entry(line:gsub("^%s*", ""))
+
+        if #leading_whitespace > #last_leading_whitespace then
+            local last_menu = menus[last_leading_whitespace]
+
+            if not last_menu[#last_menu].submenu then
+                show_error("menu.conf is malformed: " .. line ..
+                           " has leading whitespace but no parent menu was defined")
+                return
+            end
+
+            menus[leading_whitespace] = last_menu[#last_menu].submenu
+        end
+
+        if line == "" then
+            -- Determine the depth of the separator from the next line.
+            table.insert(menus[lines[i + 1]:match("%s*")], entry)
+        else
+            table.insert(menus[leading_whitespace], entry)
+            last_leading_whitespace = leading_whitespace
+        end
+    end
+
+    mp.set_property_native("menu-data", data)
+
+    mp.command(
+        use_context_menu_script
+            and "script-message-to context_menu open"
+            or "context-menu"
+    )
+
+    active_bindings = nil
+    cached_properties = {}
+    property_cache = {}
+end, { complex = true })
