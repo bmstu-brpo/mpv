@@ -2132,6 +2132,21 @@ static void info_done(void *data, struct wp_image_description_info_v1 *image_des
     wp_image_description_info_v1_destroy(image_description_info);
     if (wd->is_parametric) {
         wl->preferred_csp = wd->csp;
+        MP_VERBOSE(wl, "Preferred surface feedback received:\n");
+        MP_VERBOSE(wl, "  transfer: %s, primaries: %s\n",
+                       m_opt_choice_str(pl_csp_trc_names, wl->preferred_csp.transfer),
+                       m_opt_choice_str(pl_csp_prim_names, wl->preferred_csp.primaries));
+        MP_VERBOSE(wl, "  max_cll=%f, max_fall=%f, min_luma=%f, max_luma=%f\n",
+                       wl->preferred_csp.hdr.max_cll, wl->preferred_csp.hdr.max_fall,
+                       wl->preferred_csp.hdr.min_luma, wl->preferred_csp.hdr.max_luma);
+        MP_VERBOSE(wl, "  raw prims: red.x=%f,   red.y=%f,\n"
+                       "             green.x=%f, green.y=%f,\n"
+                       "             blue.x=%f,  blue.y=%f,\n"
+                       "             white.x=%f, white.y=%f\n",
+                       wl->preferred_csp.hdr.prim.red.x, wl->preferred_csp.hdr.prim.red.y,
+                       wl->preferred_csp.hdr.prim.green.x, wl->preferred_csp.hdr.prim.green.y,
+                       wl->preferred_csp.hdr.prim.blue.x, wl->preferred_csp.hdr.prim.blue.y,
+                       wl->preferred_csp.hdr.prim.white.x, wl->preferred_csp.hdr.prim.white.y);
     } else {
         if (wd->icc_file) {
             if (wl->icc_size) {
